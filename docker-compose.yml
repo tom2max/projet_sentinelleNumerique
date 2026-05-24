@@ -1,0 +1,31 @@
+version: '3.8'
+
+services:
+  # Base de données relationnelle principale
+  postgres:
+    image: postgres:15-alpine
+    container_name: bothunter_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: bothunter_user
+      POSTGRES_PASSWORD: bothunter_password
+      POSTGRES_DB: bothunter_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - postgres_data:/var/lib/postgresql/data
+
+  # Cache et Message Broker (Pub/Sub)
+  redis:
+    image: redis:7-alpine
+    container_name: bothunter_redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+volumes:
+  postgres_data:
+  redis_data:
