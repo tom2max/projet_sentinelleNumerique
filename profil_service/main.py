@@ -1,58 +1,89 @@
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-import httpx, psycopg2, os, uuid
-from dotenv import load_dotenv
+import httpx
+import psycopg2
+from pydantic import BaseModel
+from typing import List
+import os
 
-load_dotenv()
-app = FastAPI(title="Profil Service")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app = FastAPI(title="Profil Service - Bot-Hunter")
 
-def get_db():
-    return psycopg2.connect(
-        host=os.getenv("DB_HOST"),
-        port=os.getenv("DB_PORT"),
-        dbname=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD")
-    )
+# Informations de connexion (Pointent vers vos conteneurs Docker)
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_NAME = os.getenv("DB_NAME", "bothunter_db")
+DB_USER = os.getenv("DB_USER", "bothunter_user")
+DB_PASS = os.getenv("DB_PASS", "bothunter_password")
 
-def to_uuid(val: str) -> str:
+# URL de l'API Mock (à adapter selon l'emplacement exact de votre mock)
+MOCK_API_URL = "http://localhost:8000/mock/profiles" 
+
+# Modèles de données internes (DTO) conformes à votre diagramme de classes
+class PublicationDTO(BaseModel):
+    id: str
+    contenu: str
+    timestamp: str
+    likes: int
+    retweets: int
+
+class ProfilSocialDTO(BaseModel):
+    id: str
+    username: str
+    nbFollowers: int
+    dateCreation: str
+    isVerified: bool
+    publications: List[PublicationDTO]
+
+@app.get("/profil/{profil_id}", response_model=ProfilSocialDTO)
+async def get_and_normalize_profil(profil_id: str):
+    # 1. Récupération des données brutes depuis le Mock API sociale
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(f"{MOCK_API_URL}/{profil_id}")
+            if response.status_code != 200:
+                raise HTTPException(status_code=404, detail="Profil introuvable sur la plateforme sociale")
+            raw_data = response.json()
+        except httpx.RequestError:
+            raise HTTPException(status_code=503, detail="Le service Mock API sociale est inaccessible")
+
+    # 2. Pattern Adapter : Transformation/Normalisation des données
     try:
-        return str(uuid.UUID(val))
-    except ValueError:
-        return str(uuid.uuid5(uuid.NAMESPACE_DNS, val))
-
-@app.get("/profil/{profil_id}")
-def fetch_and_store(profil_id: str):
-    try:
-        r = httpx.get(f"http://localhost:8001/profil/{profil_id}", timeout=5)
-        data = r.json()
+        profil_adapte = ProfilSocialDTO(
+            id=raw_data.get("id"),
+            username=raw_data.get("username"),
+            nbFollowers=raw_data.get("nb_followers", 0),
+            dateCreation=raw_data.get("date_creation", ""),
+            isVerified=raw_data.get("is_verified", False),
+            publications=[
+                PublicationDTO(
+                    id=pub.get("id"),
+                    contenu=pub.get("text") or pub.get("contenu"),
+                    timestamp=pub.get("timestamp"),
+                    likes=pub.get("likes", 0),
+                    retweets=pub.get("retweets", 0)
+                ) for pub in raw_data.get("publications", [])
+            ]
+        )
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f"Mock API inaccessible: {e}")
+        raise HTTPException(status_code=500, detail=f"Erreur lors de la normalisation : {str(e)}")
 
-    conn = get_db()
-    cur  = conn.cursor()
-    profil_uuid = to_uuid(data["id"])
+    # 3. Persistance dans la base de données PostgreSQL locale (Docker)
+    try:
+        conn = psycopg2.connect(host=DB_HOST, database=DB_NAME, user=DB_USER, password=DB_PASS)
+        cursor = conn.cursor()
+        
+        cursor.execute(
+            """
+            INSERT INTO profil_social (id, username, nb_followers, date_creation, is_verified, source)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username;
+            """,
+            (profil_adapte.id, profil_adapte.username, profil_adapte.nbFollowers, 
+             profil_adapte.dateCreation or None, profil_adapte.isVerified, "MockAPI")
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
+    except Exception as db_err:
+        # On affiche l'erreur en console mais on renvoie quand même le profil pour ne pas bloquer le système
+        print(f"[Erreur Base de données] Sauvegarde échouée : {db_err}")
 
-    cur.execute("""
-        INSERT INTO profil_social (id, username, nb_followers, date_creation, is_verified, source)
-        VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING
-    """, (profil_uuid, data["username"], data["nb_followers"],
-          data["date_creation"], data["is_verified"], data["source"]))
-
-    for pub in data.get("publications", []):
-        pub_uuid = to_uuid(pub["id"])
-        cur.execute("""
-            INSERT INTO publication (id, profil_id, contenu, timestamp, likes, retweets)
-            VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING
-        """, (pub_uuid, profil_uuid, pub["contenu"],
-              pub["timestamp"], pub["likes"], pub["retweets"]))
-
-    conn.commit()
-    cur.close()
-    conn.close()
-    return {"message": "Profil sauvegardé", "profil_id": profil_uuid, "publications": len(data["publications"])}
-
-@app.get("/")
-def root():
-    return {"message": "Profil Service opérationnel"}
+    return profil_adapte
